@@ -325,6 +325,118 @@ def indexed_gate_rmsnorm_scale_shift_(
     )
 
 
+@triton.jit
+def _indexed_gate_rmsnorm_scale_shift_sum2_kernel(
+    y_ptr,
+    x_ptr,
+    p0_ptr,
+    p1_ptr,
+    gate_ptr,
+    w_ptr,
+    scale_ptr,
+    shift_ptr,
+    idx_ptr,
+    gate_row_stride,
+    mod_row_stride,
+    idx_stride,
+    DIM: tl.constexpr,
+    EPS: tl.constexpr,
+    BLOCK_SIZE_DIM: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_SIZE_DIM)
+    mask = cols < DIM
+    index = tl.load(idx_ptr + row * idx_stride)
+
+    x = tl.load(x_ptr + row * DIM + cols, mask=mask, other=0.0).to(tl.float32)
+    gate = tl.load(gate_ptr + index * gate_row_stride + cols, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    p0 = tl.load(p0_ptr + row * DIM + cols, mask=mask, other=0.0).to(tl.float32)
+    p1 = tl.load(p1_ptr + row * DIM + cols, mask=mask, other=0.0).to(tl.float32)
+    other = round_bf16_to_fp32(p0 + p1)
+    x = (x + round_bf16_to_fp32(gate * other)).to(x_ptr.dtype.element_ty)
+    tl.store(x_ptr + row * DIM + cols, x, mask=mask)
+
+    x = x.to(tl.float32)
+    mod_ptr = index * mod_row_stride + cols
+    rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) / DIM + EPS)
+    w = tl.load(w_ptr + cols, mask=mask).to(tl.float32)
+    scale = tl.load(scale_ptr + mod_ptr, mask=mask).to(tl.float32)
+    shift = tl.load(shift_ptr + mod_ptr, mask=mask).to(tl.float32)
+    y = (x * rstd * w) * (1.0 + scale) + shift
+    tl.store(y_ptr + row * DIM + cols, y, mask=mask)
+
+
+def can_use_indexed_gate_rmsnorm_scale_shift_sum2(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    partial0: torch.Tensor,
+    partial1: torch.Tensor,
+    weight: torch.Tensor,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+) -> bool:
+    return (
+        partial0.shape == partial1.shape == x.shape
+        and partial0.dtype == partial1.dtype == torch.bfloat16
+        and partial0.is_contiguous()
+        and partial1.is_contiguous()
+        and partial0.device == partial1.device == x.device
+        and can_use_indexed_gate_rmsnorm_scale_shift(
+            x, gate, partial0, weight, shift, scale, indices
+        )
+    )
+
+
+def indexed_gate_rmsnorm_scale_shift_sum2_(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    partial0: torch.Tensor,
+    partial1: torch.Tensor,
+    weight: torch.Tensor,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+    eps: float,
+) -> torch.Tensor | None:
+    """``indexed_gate_rmsnorm_scale_shift_`` whose ``other`` is the bf16 sum of
+    two TP partials (rank 0, then rank 1). ``x`` is updated in place.
+
+    None when the operands cannot take this kernel. Empty rows return an empty
+    tensor and leave ``x`` unchanged.
+    """
+    if x.ndim == 2 and x.shape[0] == 0:
+        return torch.empty_like(x)
+    if not can_use_indexed_gate_rmsnorm_scale_shift_sum2(
+        x, gate, partial0, partial1, weight, shift, scale, indices
+    ):
+        return None
+    out = torch.empty_like(x)
+    rows, dim = x.shape
+    with torch.get_device_module().device(x.device):
+        _indexed_gate_rmsnorm_scale_shift_sum2_kernel[(rows,)](
+            out,
+            x,
+            partial0,
+            partial1,
+            gate,
+            weight,
+            scale,
+            shift,
+            indices,
+            gate.stride(0),
+            scale.stride(0),
+            indices.stride(0),
+            DIM=dim,
+            EPS=eps,
+            BLOCK_SIZE_DIM=triton.next_power_of_2(dim),
+            num_warps=8,
+        )
+    return out
+
+
 def can_use_rmsnorm_indexed_scale_shift(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -368,8 +480,10 @@ def rmsnorm_indexed_scale_shift(
 
 __all__ = [
     "can_use_indexed_gate_rmsnorm_scale_shift",
+    "can_use_indexed_gate_rmsnorm_scale_shift_sum2",
     "can_use_rmsnorm_indexed_scale_shift",
     "indexed_gate_rmsnorm_scale_shift_",
+    "indexed_gate_rmsnorm_scale_shift_sum2_",
     "can_use_rmsnorm_scale_shift_per_token",
     "rmsnorm_indexed_scale_shift",
     "rmsnorm_scale_shift_per_token",

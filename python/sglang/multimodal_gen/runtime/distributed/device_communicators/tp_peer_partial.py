@@ -10,6 +10,11 @@ the transfer is that kernel's loads and the separate reduce pass is gone.
 Two slots alternate per call. A rank rewrites a slot two calls later, queued
 behind its wait for the peer's next publish, and the peer issues that publish
 in stream order after the kernel that read the slot.
+
+When ``pipeline`` is set and the row count is large enough, the GEMM is split
+along M and each finished chunk is copied into the peer's receive buffer on
+the copy engine while the next chunk's GEMM runs. The epilogue then reads two
+local buffers. Both ranks must pass the same ``pipeline`` flag.
 """
 
 import logging
@@ -29,6 +34,30 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_mult
 from sglang.multimodal_gen.runtime.platforms import current_platform
 
 logger = logging.getLogger(__name__)
+
+# Below this, one GEMM is shorter than a useful copy overlap. 3072 bf16 rows
+# of MiniMax-H3's 5376-wide activation are about 33 MiB, past the point where
+# the image path's NCCL all-reduce dominates a single launch.
+_PIPELINE_MIN_ROWS = 3072
+
+
+def _chunk_bounds(rows: int) -> list[int]:
+    """Row cuts for a split-M GEMM. Two chunks under 8192 rows, else four.
+
+    Each cut except the tail is a multiple of 256. A tail shorter than 256
+    rows is merged into the previous chunk.
+    """
+    chunks = 4 if rows >= 8192 else 2
+    chunk = ((rows // chunks) + 255) // 256 * 256
+    if chunk <= 0:
+        return [0, rows]
+    bounds = [0]
+    while bounds[-1] + chunk < rows:
+        bounds.append(bounds[-1] + chunk)
+    bounds.append(rows)
+    if len(bounds) >= 3 and bounds[-1] - bounds[-2] < 256:
+        bounds.pop(-2)
+    return bounds
 
 
 def _open_peer(t: torch.Tensor, group, rank: int) -> torch.Tensor:
@@ -59,6 +88,9 @@ class TpPeerPartials:
         self.peer_flag = None
         # dtype -> (mine, theirs), each [2, numel]
         self.buffers = {}
+        # local receive slots the peer's copy engine fills, and the peer's
+        self.recv_buffers = {}
+        self.copy_stream = None
         self.calls = 0
         self.failed = False
         self.inited = False
@@ -98,6 +130,7 @@ class TpPeerPartials:
         self.memops = memops
         self.flag = ipc_shareable_zeros(1, dtype=torch.int32)
         self.peer_flag = _open_peer(self.flag, group, self.rank)
+        self.copy_stream = torch.cuda.Stream()
         self.group = group
         self.inited = True
 
@@ -131,28 +164,73 @@ class TpPeerPartials:
             return False
         return True
 
-    def next_slot(
-        self, numel: int, dtype: torch.dtype
+    def _buffer_pair(
+        self, store: dict, numel: int, dtype: torch.dtype
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """This call's flat (mine, theirs) staging views of `numel` elements.
+        """``(local, peer)`` buffers of at least ``numel`` elements.
 
-        Growing the buffers is a group collective, so both ranks must reach a
-        new size at the same call.
+        Growing is a group collective, so both ranks must reach a new size at
+        the same call.
         """
-        pair = self.buffers.get(dtype)
+        pair = store.get(dtype)
         if pair is None or pair[0].shape[1] < numel:
             # queued kernels may still read the old mappings
             torch.cuda.synchronize()
-            self.buffers.pop(dtype, None)
-            del pair
+            store.pop(dtype, None)
             mine = ipc_shareable_zeros(2, numel, dtype=dtype)
-            pair = self.buffers[dtype] = (
-                mine,
-                _open_peer(mine, self.group, self.rank),
-            )
+            pair = store[dtype] = (mine, _open_peer(mine, self.group, self.rank))
+        return pair
+
+    def next_slot(
+        self, numel: int, dtype: torch.dtype
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """This call's flat (mine, theirs) staging views of `numel` elements."""
+        pair = self._buffer_pair(self.buffers, numel, dtype)
         self.calls += 1
         slot = self.calls & 1
         return pair[0][slot, :numel], pair[1][slot, :numel]
+
+    def recv_slot(
+        self, numel: int, dtype: torch.dtype
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """This call's ``(local recv, peer recv)`` views.
+
+        The peer copies its partial into ``peer recv``. Opening the mapping is
+        a collective, so both ranks call this together, after ``next_slot``.
+        """
+        pair = self._buffer_pair(self.recv_buffers, numel, dtype)
+        slot = self.calls & 1
+        return pair[0][slot, :numel], pair[1][slot, :numel]
+
+    def exchange_pipelined(self, layer, hidden: torch.Tensor, mine, peer_recv) -> None:
+        """Chunk ``layer``'s GEMM into ``mine`` and DMA each chunk to ``peer_recv``.
+
+        The sequence number is published on the copy stream, after the copies,
+        and the compute stream waits for the peer's publish before returning.
+        """
+        main = torch.cuda.current_stream()
+        copy = self.copy_stream
+        rows, dim = mine.shape
+        row_bytes = dim * mine.element_size()
+        bounds = _chunk_bounds(rows)
+        for start, end in zip(bounds, bounds[1:]):
+            layer.partial_into_rows(hidden, mine, start, end)
+            ready = torch.cuda.Event()
+            ready.record(main)
+            with torch.cuda.stream(copy):
+                copy.wait_event(ready)
+                self.memops.copy2d(
+                    copy,
+                    peer_recv[start].data_ptr(),
+                    row_bytes,
+                    mine[start].data_ptr(),
+                    row_bytes,
+                    row_bytes,
+                    end - start,
+                )
+        self.memops.write(copy, self.peer_flag, self.calls)
+        main.wait_stream(copy)
+        self.memops.wait(main, self.flag, self.calls)
 
     def publish_and_wait(self) -> None:
         """Tell the peer this call's partial is written; hold the stream until
@@ -166,14 +244,20 @@ TP_PEER_PARTIALS = TpPeerPartials()
 
 
 def staged_partials(
-    layer, hidden: torch.Tensor, like: torch.Tensor
+    layer,
+    hidden: torch.Tensor,
+    like: torch.Tensor,
+    *,
+    pipeline: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Run the RowParallelLinear ``layer`` on ``hidden`` without its all-reduce:
-    this rank's and the peer's partial sums of the ``like``-shaped output, as
-    ``[rows, dim]``, for a kernel that adds them as it reads.
+    """Run the RowParallelLinear ``layer`` on ``hidden`` without its all-reduce.
 
-    None, before anything is exchanged, when the layer or the group cannot.
-    Every rank decides alike: the checks read only what the ranks share.
+    Returns this rank's partial and the peer's, as ``[rows, dim]``. With
+    ``pipeline`` and enough rows, the peer's partial is a local receive buffer
+    filled by the copy engine; otherwise it is the peer's GEMM output, read
+    remotely. None, before anything is exchanged, when the layer or the group
+    cannot. Every rank decides alike: the checks read only what the ranks share,
+    including ``pipeline``.
     """
     if (
         layer.tp_size != 2
@@ -183,8 +267,14 @@ def staged_partials(
     ):
         return None
     dim = like.shape[-1]
+    rows = like.numel() // dim
     mine, theirs = TP_PEER_PARTIALS.next_slot(like.numel(), like.dtype)
-    mine, theirs = mine.view(-1, dim), theirs.view(-1, dim)
+    mine, theirs = mine.view(rows, dim), theirs.view(rows, dim)
+    if pipeline and rows >= _PIPELINE_MIN_ROWS:
+        recv, peer_recv = TP_PEER_PARTIALS.recv_slot(like.numel(), like.dtype)
+        recv, peer_recv = recv.view(rows, dim), peer_recv.view(rows, dim)
+        TP_PEER_PARTIALS.exchange_pipelined(layer, hidden, mine, peer_recv)
+        return mine, recv
     layer.partial_into(hidden, mine)
     TP_PEER_PARTIALS.publish_and_wait()
     return mine, theirs

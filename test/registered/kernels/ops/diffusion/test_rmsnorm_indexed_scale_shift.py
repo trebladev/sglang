@@ -9,9 +9,11 @@ import torch.nn as nn
 
 from sglang.kernels.ops.diffusion import (
     can_use_indexed_gate_rmsnorm_scale_shift,
+    can_use_indexed_gate_rmsnorm_scale_shift_sum2,
     can_use_rmsnorm_indexed_scale_shift,
     indexed_gate_bf16_,
     indexed_gate_rmsnorm_scale_shift_,
+    indexed_gate_rmsnorm_scale_shift_sum2_,
     indexed_scale_shift_bf16_,
     rmsnorm_indexed_scale_shift,
 )
@@ -81,6 +83,37 @@ def test_gated_norm_matches_gate_then_norm_bitwise(rows: int, hidden: int) -> No
     got = indexed_gate_rmsnorm_scale_shift_(
         x, gate, other, weight, shift, scale, indices, EPS
     )
+    assert torch.equal(x, x_ref) and torch.equal(got, ref)
+
+
+@pytest.mark.parametrize("hidden", [1024, 5376])
+@pytest.mark.parametrize("rows", [1, 37, 8256])
+def test_gated_norm_sum2_matches_rounded_sum_bitwise(rows: int, hidden: int) -> None:
+    """Summing the two partials inside the fused kernel matches gating the
+    already-rounded sum, including the in-place residual."""
+    x, weight, shift, scale, indices = _inputs(rows, hidden, rows * hidden + 3)
+    g = torch.Generator(device="cuda").manual_seed(rows + 11)
+    partial0 = (4 * torch.randn(rows, hidden, device="cuda", generator=g)).to(
+        torch.bfloat16
+    )
+    partial1 = (4 * torch.randn(rows, hidden, device="cuda", generator=g)).to(
+        torch.bfloat16
+    )
+    gate = (torch.randn(3, 6 * hidden, device="cuda", generator=g)).to(torch.bfloat16)[
+        :, 2 * hidden : 3 * hidden
+    ]
+    assert can_use_indexed_gate_rmsnorm_scale_shift_sum2(
+        x, gate, partial0, partial1, weight, shift, scale, indices
+    )
+    summed = (partial0.float() + partial1.float()).to(torch.bfloat16)
+    x_ref = x.clone()
+    ref = indexed_gate_rmsnorm_scale_shift_(
+        x_ref, gate, summed, weight, shift, scale, indices, EPS
+    )
+    got = indexed_gate_rmsnorm_scale_shift_sum2_(
+        x, gate, partial0, partial1, weight, shift, scale, indices, EPS
+    )
+    assert got is not None
     assert torch.equal(x, x_ref) and torch.equal(got, ref)
 
 

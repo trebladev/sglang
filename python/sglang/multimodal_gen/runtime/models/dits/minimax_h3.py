@@ -39,9 +39,12 @@ from sglang.kernels.ops.diffusion import (
     fused_qknorm_rope_out_of_place,
     indexed_gate_bf16,
     indexed_gate_bf16_,
+    indexed_gate_bf16_sum2,
+    indexed_gate_bf16_sum2_,
     indexed_gate_fp32,
     indexed_gate_fp32_,
     indexed_gate_rmsnorm_scale_shift_,
+    indexed_gate_rmsnorm_scale_shift_sum2_,
     indexed_scale_shift_bf16_,
     indexed_scale_shift_fp32_,
     indexed_scale_shift_mxfp8_,
@@ -524,6 +527,104 @@ def _modulate_gate(
                 return indexed_gate_fp32_(x, gate, other, indices)
             return indexed_gate_fp32(x, gate, other, indices)
     return (x + gate.index_select(0, indices) * other).to(dtype)
+
+
+def _ordered_tp2_partials(
+    layer: nn.Module,
+    hidden: torch.Tensor,
+    like: torch.Tensor,
+    *,
+    pipeline: bool,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Rank-0 then rank-1 partials of ``layer(hidden)``, or None before any
+    exchange. Both ranks pass the same ``pipeline`` flag."""
+    if (
+        type(layer) is not RowParallelLinear
+        or like.dtype != _BF16_DTYPE
+        or hidden.dtype != _BF16_DTYPE
+    ):
+        return None
+    from sglang.multimodal_gen.runtime.distributed.device_communicators.tp_peer_partial import (
+        TP_PEER_PARTIALS,
+        staged_partials,
+    )
+
+    pair = staged_partials(layer, hidden, like, pipeline=pipeline)
+    if pair is None:
+        return None
+    mine, other = pair
+    if TP_PEER_PARTIALS.rank == 0:
+        return mine, other
+    return other, mine
+
+
+def _sum_ordered_partials(
+    partials: tuple[torch.Tensor, torch.Tensor], like: torch.Tensor
+) -> torch.Tensor:
+    partial0, partial1 = partials
+    return (partial0.float() + partial1.float()).to(dtype=like.dtype).view(like.shape)
+
+
+def _gate_from_partials(
+    residual: torch.Tensor,
+    gate: torch.Tensor,
+    partials: tuple[torch.Tensor, torch.Tensor],
+    indices: torch.Tensor,
+    *,
+    allow_inplace: bool,
+) -> torch.Tensor:
+    """Gated residual over the bf16 sum of two TP partials.
+
+    When the fused kernel declines, add the partials locally. Do not all-reduce
+    again: the peer is waiting on this epilogue, not on a collective.
+    """
+    partial0, partial1 = partials
+    out = (
+        indexed_gate_bf16_sum2_(residual, gate, partial0, partial1, indices)
+        if allow_inplace
+        else indexed_gate_bf16_sum2(residual, gate, partial0, partial1, indices)
+    )
+    if out is not None:
+        return out
+    return _modulate_gate(
+        residual,
+        gate,
+        _sum_ordered_partials(partials, residual),
+        indices,
+        dtype=_BF16_DTYPE,
+        allow_inplace=allow_inplace,
+    )
+
+
+def _mlp_gate_from_partials(
+    mlp: nn.Module,
+    h: torch.Tensor,
+    residual: torch.Tensor,
+    gate: torch.Tensor,
+    indices: torch.Tensor,
+    *,
+    pipeline: bool,
+) -> torch.Tensor | None:
+    """Unquantized fc1 + SiLU + fc2, with fc2's all-reduce folded into the gate.
+
+    None before fc1 runs, when this split is unavailable. The caller then uses
+    ``mlp.forward``.
+    """
+    if (
+        not isinstance(h, torch.Tensor)
+        or h.device.type != "cuda"
+        or _accepts_mxfp8_input(mlp.fc1)
+        or _accepts_mxfp8_input(mlp.fc2)
+        or mlp._npu_swiglu is not None
+    ):
+        return None
+    hidden, _ = mlp.fc1(h)
+    hidden = _silu_mul(hidden, reuse_input=mlp.reuse_fc1_activation)
+    partials = _ordered_tp2_partials(mlp.fc2, hidden, residual, pipeline=pipeline)
+    if partials is None:
+        out, _ = mlp.fc2(hidden)
+        return _modulate_gate(residual, gate, out, indices, dtype=_BF16_DTYPE)
+    return _gate_from_partials(residual, gate, partials, indices, allow_inplace=True)
 
 
 def _silu_mul(hidden: torch.Tensor, *, reuse_input: bool) -> torch.Tensor:
@@ -1613,13 +1714,50 @@ class MiniMaxH3Attention(nn.Module):
         so cu_seqlens retains global packed-document semantics. The inverse
         all-to-all restores the row shard before the output projection.
         """
+        out, projected = self.forward_before_out_proj(
+            x,
+            rope_cache=rope_cache,
+            cu_seqlens=cu_seqlens,
+            cu_seqlens_host=cu_seqlens_host,
+            max_seqlen=max_seqlen,
+            subblock_sparse_query_block_mask=subblock_sparse_query_block_mask,
+            ulysses_active=ulysses_active,
+            ring_active=ring_active,
+            x_prequant=x_prequant,
+        )
+        if not projected:
+            out, _ = self.out_proj(out)
+        return out
+
+    def forward_before_out_proj(
+        self,
+        x: torch.Tensor,
+        *,
+        rope_cache: tuple[torch.Tensor, torch.Tensor] | None,
+        cu_seqlens: torch.Tensor,
+        cu_seqlens_host: tuple[int, ...] | None = None,
+        max_seqlen: int,
+        subblock_sparse_query_block_mask: torch.Tensor | None = None,
+        ulysses_active: bool = False,
+        ring_active: bool = False,
+        x_prequant: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, bool]:
+        """Attention activation and whether ``out_proj`` was already applied.
+
+        The dense CUDA path returns the pre-projection tensor so the block can
+        fold that row-parallel GEMM into the gated residual. MPS and the VDN
+        hybrid already include ``out_proj``.
+        """
         if x.device.type == "mps" and not ulysses_active:
-            return self._forward_mps_streamed_attention(
-                x,
-                rope_cache=rope_cache,
-                cu_seqlens=cu_seqlens,
-                cu_seqlens_host=cu_seqlens_host,
-                max_seqlen=max_seqlen,
+            return (
+                self._forward_mps_streamed_attention(
+                    x,
+                    rope_cache=rope_cache,
+                    cu_seqlens=cu_seqlens,
+                    cu_seqlens_host=cu_seqlens_host,
+                    max_seqlen=max_seqlen,
+                ),
+                True,
             )
 
         total = x.shape[0]
@@ -1633,18 +1771,21 @@ class MiniMaxH3Attention(nn.Module):
             and self._attention_backend_enum
             is AttentionBackendEnum.HYBRID_WINDOW_ATTN_H3
         ):
-            return self.hybrid(
-                self,
-                x,
-                q,
-                k,
-                v,
-                rope_cache=rope_cache,
-                cu_seqlens=cu_seqlens,
-                cu_seqlens_host=cu_seqlens_host,
-                max_seqlen=max_seqlen,
-                ulysses_active=ulysses_active,
-                ring_active=ring_active,
+            return (
+                self.hybrid(
+                    self,
+                    x,
+                    q,
+                    k,
+                    v,
+                    rope_cache=rope_cache,
+                    cu_seqlens=cu_seqlens,
+                    cu_seqlens_host=cu_seqlens_host,
+                    max_seqlen=max_seqlen,
+                    ulysses_active=ulysses_active,
+                    ring_active=ring_active,
+                ),
+                True,
             )
         # The fused qk-norm/RoPE, pipelined Ulysses exchange and attention kernels
         # are untraceable, and the traceable fallback is slower than eager, so a
@@ -1663,8 +1804,7 @@ class MiniMaxH3Attention(nn.Module):
             ulysses_active=ulysses_active,
             ring_active=ring_active,
         )
-        out, _ = self.out_proj(out)
-        return out
+        return out, False
 
     def _attend(
         self,
@@ -2059,7 +2199,10 @@ class MiniMaxH3DiTBlock(nn.Module):
                 dtype=_BF16_DTYPE,
                 fused=MINIMAX_H3_NORM_MODULATE.is_enabled(self),
             )
-        h = self.attn(
+        # Lossless/high mounts the fused norm and overlaps the GEMM with the
+        # copy. Exact keeps one GEMM so the partial sum matches the all-reduce.
+        pipeline = MINIMAX_H3_NORM_MODULATE.is_enabled(self)
+        attn_out, projected = self.attn.forward_before_out_proj(
             h,
             x_prequant=h_prequant,
             rope_cache=rope_cache,
@@ -2070,6 +2213,47 @@ class MiniMaxH3DiTBlock(nn.Module):
             ulysses_active=ulysses_active,
             ring_active=ring_active,
         )
+        # Cache-DiT keeps the block input. Skip the in-place attention residual
+        # there; the MLP residual below is block-local and may still fuse.
+        partials = None
+        if not projected and not self.preserve_input_for_cache_dit:
+            partials = _ordered_tp2_partials(
+                self.attn.out_proj, attn_out, residual, pipeline=pipeline
+            )
+        if partials is not None and self._fuses_gate_norm2(
+            residual, gate_msa, partials[0], shift_mlp, scale_mlp, combined_indices
+        ):
+            h = indexed_gate_rmsnorm_scale_shift_sum2_(
+                residual,
+                gate_msa,
+                partials[0],
+                partials[1],
+                self.norm2.weight,
+                shift_mlp,
+                scale_mlp,
+                combined_indices,
+                self.norm2.eps,
+            )
+            if h is not None:
+                return self._gated_mlp(
+                    h, residual, gate_mlp, combined_indices, pipeline=pipeline
+                )
+            h = _sum_ordered_partials(partials, residual)
+        elif partials is not None:
+            x = _gate_from_partials(
+                residual,
+                gate_msa,
+                partials,
+                combined_indices,
+                allow_inplace=True,
+            )
+            return self._mlp_tail(
+                x, shift_mlp, scale_mlp, gate_mlp, combined_indices, pipeline=pipeline
+            )
+        elif projected:
+            h = attn_out
+        else:
+            h, _ = self.attn.out_proj(attn_out)
         if self._fuses_gate_norm2(
             residual, gate_msa, h, shift_mlp, scale_mlp, combined_indices
         ):
@@ -2084,8 +2268,8 @@ class MiniMaxH3DiTBlock(nn.Module):
                 combined_indices,
                 self.norm2.eps,
             )
-            return _modulate_gate(
-                residual, gate_mlp, self.mlp(h), combined_indices, dtype=_BF16_DTYPE
+            return self._gated_mlp(
+                h, residual, gate_mlp, combined_indices, pipeline=pipeline
             )
         x = _modulate_gate(
             residual,
@@ -2095,7 +2279,38 @@ class MiniMaxH3DiTBlock(nn.Module):
             dtype=_BF16_DTYPE,
             allow_inplace=not self.preserve_input_for_cache_dit,
         )
+        return self._mlp_tail(
+            x, shift_mlp, scale_mlp, gate_mlp, combined_indices, pipeline=pipeline
+        )
 
+    def _gated_mlp(
+        self,
+        h: torch.Tensor,
+        residual: torch.Tensor,
+        gate_mlp: torch.Tensor,
+        combined_indices: torch.Tensor,
+        *,
+        pipeline: bool,
+    ) -> torch.Tensor:
+        gated = _mlp_gate_from_partials(
+            self.mlp, h, residual, gate_mlp, combined_indices, pipeline=pipeline
+        )
+        if gated is not None:
+            return gated
+        return _modulate_gate(
+            residual, gate_mlp, self.mlp(h), combined_indices, dtype=_BF16_DTYPE
+        )
+
+    def _mlp_tail(
+        self,
+        x: torch.Tensor,
+        shift_mlp: torch.Tensor,
+        scale_mlp: torch.Tensor,
+        gate_mlp: torch.Tensor,
+        combined_indices: torch.Tensor,
+        *,
+        pipeline: bool,
+    ) -> torch.Tensor:
         residual = x
         if _accepts_mxfp8_input(self.mlp.fc1):
             h = self.norm2(x)
@@ -2119,8 +2334,10 @@ class MiniMaxH3DiTBlock(nn.Module):
                 dtype=_BF16_DTYPE,
                 fused=MINIMAX_H3_NORM_MODULATE.is_enabled(self),
             )
-            h = self.mlp(h)
-        # `residual` is block-local here (see above), so this stays in-place
+            return self._gated_mlp(
+                h, residual, gate_mlp, combined_indices, pipeline=pipeline
+            )
+        # `residual` is block-local here (see forward), so this stays in-place
         # even while Cache-DiT is attached.
         return _modulate_gate(
             residual,

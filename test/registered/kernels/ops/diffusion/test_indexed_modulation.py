@@ -10,6 +10,8 @@ import torch
 from sglang.kernels.ops.diffusion import (
     indexed_gate_bf16,
     indexed_gate_bf16_,
+    indexed_gate_bf16_sum2,
+    indexed_gate_bf16_sum2_,
     indexed_gate_fp32,
     indexed_gate_fp32_,
     indexed_scale_shift_bf16_,
@@ -59,6 +61,22 @@ def test_indexed_gate_matches_torch(rows: int, hidden: int) -> None:
     ref = (x.float() + _bf16(gate[indices].float() * other.float())).to(torch.bfloat16)
     assert torch.equal(indexed_gate_bf16(x, gate, other, indices), ref)
     assert torch.equal(indexed_gate_bf16_(x.clone(), gate, other, indices), ref)
+
+
+@pytest.mark.parametrize("hidden", HIDDEN)
+@pytest.mark.parametrize("rows", ROWS)
+def test_indexed_gate_sum2_matches_gate_of_rounded_sum(rows: int, hidden: int) -> None:
+    x, _, gate, _, indices = _inputs(rows, hidden, rows * hidden + 9)
+    g = torch.Generator(device="cuda").manual_seed(rows + hidden)
+    partial0 = torch.randn(rows, hidden, device="cuda", generator=g).to(torch.bfloat16)
+    partial1 = torch.randn(rows, hidden, device="cuda", generator=g).to(torch.bfloat16)
+    summed = (partial0.float() + partial1.float()).to(torch.bfloat16)
+    ref = indexed_gate_bf16_(x.clone(), gate, summed, indices)
+    got = indexed_gate_bf16_sum2_(x.clone(), gate, partial0, partial1, indices)
+    assert got is not None and torch.equal(got, ref)
+    out = indexed_gate_bf16_sum2(x, gate, partial0, partial1, indices)
+    assert out is not None and torch.equal(out, ref)
+    assert torch.equal(x, _inputs(rows, hidden, rows * hidden + 9)[0])
 
 
 def _fp32_table(rows: int, hidden: int, seed: int) -> torch.Tensor:

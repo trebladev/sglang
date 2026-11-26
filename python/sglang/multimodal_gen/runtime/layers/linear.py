@@ -1425,12 +1425,26 @@ class RowParallelLinear(ParallelLinear):
     def partial_into(self, input_: torch.Tensor, out: torch.Tensor) -> None:
         """This rank's partial sum of ``forward``, before the all-reduce, written
         into the 2D ``out``: the mm / addmm that ``F.linear`` lowers to."""
+        self.partial_into_rows(input_, out, 0, out.shape[0])
+
+    def partial_into_rows(
+        self, input_: torch.Tensor, out: torch.Tensor, row_start: int, row_end: int
+    ) -> None:
+        """``partial_into`` for output rows ``[row_start, row_end)``.
+
+        A bias is added on each covered row, so splitting the row range and
+        concatenating the chunks matches one GEMM.
+        """
         bias = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
         rows = input_.reshape(-1, input_.shape[-1])
+        src = rows[row_start:row_end]
+        dst = out[row_start:row_end]
+        if not src.is_contiguous():
+            src = src.contiguous()
         if bias is None:
-            torch.mm(rows, self.weight.t(), out=out)
+            torch.mm(src, self.weight.t(), out=dst)
         else:
-            torch.addmm(bias, rows, self.weight.t(), out=out)
+            torch.addmm(bias, src, self.weight.t(), out=dst)
 
     def extra_repr(self) -> str:
         s = f"input_features={self.input_size_per_partition}"
